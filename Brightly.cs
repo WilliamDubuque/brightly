@@ -1,6 +1,6 @@
-// Brightly: a tiny tray app for monitor brightness, contrast, color and a night light.
+// Brightly: a Windows tray app for monitor brightness, contrast, color and a night light.
 // Brightness, contrast, RGB and the night light are sent to the monitor over DDC/CI.
-// Hue and saturation use the Windows fullscreen color effect, since the monitor has no such controls.
+// Hue and saturation use the Windows fullscreen color effect, since most monitors do not support them over DDC/CI.
 // The panel is WPF built in code (no XAML); the tray icon and its menu are WinForms.
 // Build: build.cmd (uses the C# compiler that ships with Windows).
 
@@ -407,7 +407,7 @@ namespace BrightlyTray
             int abgr = ReadDword(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\DWM", "AccentColor", unchecked((int)0xFFD77800));
             Color system = Color.FromRgb((byte)(abgr & 0xFF), (byte)((abgr >> 8) & 0xFF), (byte)((abgr >> 16) & 0xFF));
 
-            // Keep the accent's hue but make it vivid, and pair it with a neighbouring hue for gradients.
+            // Keep the accent's hue but make it vivid, and pair it with a neighboring hue for gradients.
             double h, s, l;
             ToHsl(system, out h, out s, out l);
             if (s > 0.1) s = Math.Max(0.6, Math.Min(1, s * 1.4));
@@ -1586,7 +1586,7 @@ namespace BrightlyTray
 
             var corners = new CornerRadius(Radius);
             root.Children.Add(new Border { CornerRadius = corners, Background = new LinearGradientBrush(Palette.GlassTop, Palette.GlassBottom, 90) });
-            // Accent auroras bleeding in from two corners.
+            // Soft accent-colored glows in two corners of the background.
             root.Children.Add(new Border
             {
                 CornerRadius = corners,

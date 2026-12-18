@@ -27,13 +27,6 @@ Download `Brightly.exe` from [Releases](https://github.com/WilliamDubuque/bright
 
 Run `build.cmd`. It uses the C# compiler that comes with Windows, so you don't need Visual Studio.
 
-The icon is drawn by `MakeIcon.cs`. To regenerate `Brightly.ico`:
-
-```
-%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /r:System.Drawing.dll MakeIcon.cs
-MakeIcon.exe Brightly.ico preview.png
-```
-
 ## Settings
 
 Settings are saved in `%APPDATA%\Brightly\settings.txt`.
