@@ -1,5 +1,5 @@
 // Brightly: a Windows tray app for monitor brightness, contrast, color and a night light.
-// Brightness, contrast, RGB and the night light are sent to the monitor over DDC/CI.
+// Brightness, contrast, RGB and the night light are sent to each monitor over DDC/CI.
 // Hue and saturation use the Windows fullscreen color effect, since most monitors do not support them over DDC/CI.
 // The panel is WPF built in code (no XAML); the tray icon and its menu are WinForms.
 // Build: build.cmd (uses the C# compiler that ships with Windows).
@@ -12,6 +12,7 @@ using System.Management;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -35,6 +36,35 @@ namespace BrightlyTray
             public IntPtr hPhysicalMonitor;
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szPhysicalMonitorDescription;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left, Top, Right, Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct MONITORINFOEX
+        {
+            public int cbSize;
+            public RECT rcMonitor, rcWork;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct DISPLAY_DEVICE
+        {
+            public int cb;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+            public int StateFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+        }
+
+        public const uint EDD_GET_DEVICE_INTERFACE_NAME = 1;
+        public const int DISPLAY_DEVICE_ACTIVE = 1;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct MAGCOLOREFFECT
@@ -61,6 +91,8 @@ namespace BrightlyTray
         public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdc, IntPtr lprcMonitor, IntPtr dwData);
 
         [DllImport("user32.dll")] public static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX info);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool EnumDisplayDevices(string device, uint devNum, ref DISPLAY_DEVICE dd, uint flags);
         [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
         [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -103,11 +135,18 @@ namespace BrightlyTray
         public const byte Brightness = 0x10, Contrast = 0x12, Red = 0x16, Green = 0x18, Blue = 0x1A;
     }
 
-    // Every DDC/CI capable monitor, driven together. Values are fractions 0..1 of each monitor's own range.
+    // Every DDC/CI capable monitor, each addressed by a stable key. Values are fractions 0..1 of each monitor's own range.
     class Monitors
     {
+        public class Info
+        {
+            public string Key, Name;
+        }
+
         class Mon
         {
+            public string Key, Name;
+            public int Left;
             public IntPtr Handle;
             public readonly Dictionary<byte, uint> Max = new Dictionary<byte, uint>();
             public readonly Dictionary<byte, uint> Last = new Dictionary<byte, uint>();
@@ -116,72 +155,162 @@ namespace BrightlyTray
         readonly object sync = new object();
         readonly List<Native.PHYSICAL_MONITOR[]> groups = new List<Native.PHYSICAL_MONITOR[]>();
         readonly List<Mon> mons = new List<Mon>();
+        int seen;
 
-        public int Count { get { lock (sync) return mons.Count; } }
+        // Monitors Windows knows about, including ones that don't answer DDC/CI.
+        public int Seen { get { lock (sync) return seen; } }
+
+        public List<Info> List()
+        {
+            lock (sync)
+            {
+                var list = new List<Info>();
+                foreach (var m in mons) list.Add(new Info { Key = m.Key, Name = m.Name });
+                return list;
+            }
+        }
+
+        public bool Contains(string key)
+        {
+            lock (sync) return Find(key) != null;
+        }
 
         public void Refresh()
         {
+            var names = FriendlyNames();
             lock (sync)
             {
                 foreach (var g in groups) Native.DestroyPhysicalMonitors((uint)g.Length, g);
                 groups.Clear();
                 mons.Clear();
+                seen = 0;
                 Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdc, IntPtr rect, IntPtr data)
                 {
+                    var info = new Native.MONITORINFOEX { cbSize = Marshal.SizeOf(typeof(Native.MONITORINFOEX)) };
+                    if (!Native.GetMonitorInfo(hMon, ref info)) return true;
                     uint n;
                     if (!Native.GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, out n) || n == 0) return true;
                     var arr = new Native.PHYSICAL_MONITOR[n];
                     if (!Native.GetPhysicalMonitorsFromHMONITOR(hMon, n, arr)) return true;
                     groups.Add(arr);
-                    foreach (var p in arr)
+                    seen += (int)n;
+                    List<string> ids = DeviceIds(info.szDevice);
+                    for (int i = 0; i < arr.Length; i++)
                     {
                         uint cur, max;
-                        if (!Native.GetVCPFeatureAndVCPFeatureReply(p.hPhysicalMonitor, Vcp.Brightness, IntPtr.Zero, out cur, out max) || max == 0) continue;
-                        var m = new Mon { Handle = p.hPhysicalMonitor };
+                        if (!Native.GetVCPFeatureAndVCPFeatureReply(arr[i].hPhysicalMonitor, Vcp.Brightness, IntPtr.Zero, out cur, out max) || max == 0) continue;
+                        string instance = i < ids.Count ? Instance(ids[i]) : null;
+                        string name;
+                        if (instance == null || !names.TryGetValue(instance, out name)) name = null;
+                        var m = new Mon
+                        {
+                            Key = instance ?? info.szDevice + "#" + i, Name = name,
+                            Left = info.rcMonitor.Left + i, Handle = arr[i].hPhysicalMonitor
+                        };
                         m.Max[Vcp.Brightness] = max;
                         mons.Add(m);
                     }
                     return true;
                 }, IntPtr.Zero);
+
+                // Left to right, the way they sit on the desk.
+                mons.Sort(delegate(Mon a, Mon b) { return a.Left.CompareTo(b.Left); });
+                var counts = new Dictionary<string, int>();
+                for (int i = 0; i < mons.Count; i++)
+                {
+                    if (mons[i].Name == null) mons[i].Name = "Display " + (i + 1);
+                    int c;
+                    counts.TryGetValue(mons[i].Name, out c);
+                    counts[mons[i].Name] = ++c;
+                    if (c > 1) mons[i].Name += " " + c;
+                }
             }
         }
 
-        // Value of the first monitor that answers, or -1.
-        public double Get(byte code)
+        // Device interface paths of the active monitors on one display output, such as
+        // \\?\DISPLAY#HPN3712#5&2b5a3d8c&0&UID4352#{e6f07b5f-...}.
+        static List<string> DeviceIds(string device)
         {
-            lock (sync)
+            var ids = new List<string>();
+            var dd = new Native.DISPLAY_DEVICE { cb = Marshal.SizeOf(typeof(Native.DISPLAY_DEVICE)) };
+            for (uint i = 0; Native.EnumDisplayDevices(device, i, ref dd, Native.EDD_GET_DEVICE_INTERFACE_NAME); i++)
             {
-                double result = -1;
-                foreach (var m in mons)
-                {
-                    m.Last.Remove(code);
-                    uint cur, max;
-                    if (result < 0 && Native.GetVCPFeatureAndVCPFeatureReply(m.Handle, code, IntPtr.Zero, out cur, out max) && max > 0)
+                if ((dd.StateFlags & Native.DISPLAY_DEVICE_ACTIVE) != 0) ids.Add(dd.DeviceID);
+                dd.cb = Marshal.SizeOf(typeof(Native.DISPLAY_DEVICE));
+            }
+            return ids;
+        }
+
+        // Turns a device interface path into a PnP instance id like DISPLAY\HPN3712\5&2B5A3D8C&0&UID4352.
+        static string Instance(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return null;
+            string s = id.StartsWith(@"\\?\") ? id.Substring(4) : id;
+            int guid = s.IndexOf("#{");
+            if (guid >= 0) s = s.Substring(0, guid);
+            return s.Replace('#', '\\').ToUpperInvariant();
+        }
+
+        // Model names ("HP 534pm") from each monitor's EDID, keyed by PnP instance id.
+        static Dictionary<string, string> FriendlyNames()
+        {
+            var names = new Dictionary<string, string>();
+            try
+            {
+                using (var search = new ManagementObjectSearcher(@"root\wmi", "SELECT InstanceName, UserFriendlyName FROM WmiMonitorID"))
+                    foreach (ManagementObject o in search.Get())
                     {
-                        m.Max[code] = max;
-                        result = (double)cur / max;
+                        var instance = o["InstanceName"] as string;
+                        var chars = o["UserFriendlyName"] as ushort[];
+                        if (instance == null || chars == null) continue;
+                        var sb = new StringBuilder();
+                        foreach (ushort c in chars) if (c != 0) sb.Append((char)c);
+                        if (sb.Length == 0) continue;
+                        // WMI adds a "_0" suffix to the instance id.
+                        int u = instance.LastIndexOf('_');
+                        if (u > 0) instance = instance.Substring(0, u);
+                        names[instance.ToUpperInvariant()] = sb.ToString().Trim();
                     }
-                }
-                return result;
             }
+            catch { }
+            return names;
         }
 
-        public bool Set(byte code, double fraction)
+        Mon Find(string key)
+        {
+            foreach (var m in mons) if (string.Equals(m.Key, key, StringComparison.OrdinalIgnoreCase)) return m;
+            return null;
+        }
+
+        // Current value of one monitor, or -1 if it doesn't answer.
+        public double Get(string key, byte code)
         {
             lock (sync)
             {
-                bool ok = mons.Count > 0;
-                foreach (var m in mons)
-                {
-                    uint max = MaxFor(m, code);
-                    if (max == 0) { ok = false; continue; }
-                    uint v = (uint)Math.Round(Math.Max(0, Math.Min(1, fraction)) * max);
-                    uint last;
-                    if (m.Last.TryGetValue(code, out last) && last == v) continue;
-                    if (Native.SetVCPFeature(m.Handle, code, v)) m.Last[code] = v;
-                    else ok = false;
-                }
-                return ok;
+                var m = Find(key);
+                if (m == null) return -1;
+                m.Last.Remove(code);
+                uint cur, max;
+                if (!Native.GetVCPFeatureAndVCPFeatureReply(m.Handle, code, IntPtr.Zero, out cur, out max) || max == 0) return -1;
+                m.Max[code] = max;
+                return (double)cur / max;
+            }
+        }
+
+        public bool Set(string key, byte code, double fraction)
+        {
+            lock (sync)
+            {
+                var m = Find(key);
+                if (m == null) return false;
+                uint max = MaxFor(m, code);
+                if (max == 0) return false;
+                uint v = (uint)Math.Round(Math.Max(0, Math.Min(1, fraction)) * max);
+                uint last;
+                if (m.Last.TryGetValue(code, out last) && last == v) return true;
+                if (!Native.SetVCPFeature(m.Handle, code, v)) return false;
+                m.Last[code] = v;
+                return true;
             }
         }
 
@@ -199,14 +328,13 @@ namespace BrightlyTray
     }
 
     // DDC/CI is slow (tens of ms per command), so writes go through one background thread
-    // and only the newest value per feature is sent.
+    // and only the newest value per monitor and feature is sent.
     class DdcQueue
     {
         readonly Monitors mons;
         readonly AutoResetEvent signal = new AutoResetEvent(false);
         readonly object sync = new object();
-        readonly Dictionary<byte, double> pending = new Dictionary<byte, double>();
-        bool refresh;
+        readonly Dictionary<Tuple<string, byte>, double> pending = new Dictionary<Tuple<string, byte>, double>();
 
         public DdcQueue(Monitors mons)
         {
@@ -214,15 +342,9 @@ namespace BrightlyTray
             new Thread(Work) { IsBackground = true, Name = "ddc" }.Start();
         }
 
-        public void Set(byte code, double fraction)
+        public void Set(string key, byte code, double fraction)
         {
-            lock (sync) pending[code] = fraction;
-            signal.Set();
-        }
-
-        public void Refresh()
-        {
-            lock (sync) refresh = true;
+            lock (sync) pending[Tuple.Create(key, code)] = fraction;
             signal.Set();
         }
 
@@ -233,23 +355,19 @@ namespace BrightlyTray
                 signal.WaitOne();
                 while (true)
                 {
-                    bool doRefresh, any = false;
-                    byte code = 0;
+                    Tuple<string, byte> target = null;
                     double value = 0;
                     lock (sync)
                     {
-                        doRefresh = refresh;
-                        refresh = false;
-                        foreach (var kv in pending) { code = kv.Key; value = kv.Value; any = true; break; }
-                        if (any) pending.Remove(code);
+                        foreach (var kv in pending) { target = kv.Key; value = kv.Value; break; }
+                        if (target != null) pending.Remove(target);
                     }
-                    if (doRefresh) mons.Refresh();
-                    if (!any) break;
-                    if (!mons.Set(code, value))
+                    if (target == null) break;
+                    if (!mons.Set(target.Item1, target.Item2, value) && mons.Contains(target.Item1))
                     {
                         // Handles go stale after sleep or a cable replug; re-enumerate once and retry.
                         mons.Refresh();
-                        mons.Set(code, value);
+                        mons.Set(target.Item1, target.Item2, value);
                     }
                 }
             }
@@ -258,9 +376,12 @@ namespace BrightlyTray
 
     class Settings
     {
-        public int Red = 100, Green = 100, Blue = 100, Hue = 0, Saturation = 100;
+        public int Hue = 0, Saturation = 100;
         public int Night = 0, Warmth = 50, Start = 21 * 60, End = 7 * 60;
-        public bool Exists;
+        // Red, green and blue levels for each monitor, by monitor key.
+        public readonly Dictionary<string, int[]> Rgb = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+        // The single red/green/blue setting from before colors were stored per monitor.
+        public int[] Legacy;
 
         static string FilePath
         {
@@ -273,17 +394,26 @@ namespace BrightlyTray
             try
             {
                 if (!File.Exists(FilePath)) return s;
-                s.Exists = true;
                 foreach (string line in File.ReadAllLines(FilePath))
                 {
-                    int eq = line.IndexOf('=');
-                    int v;
-                    if (eq < 0 || !int.TryParse(line.Substring(eq + 1), out v)) continue;
-                    switch (line.Substring(0, eq))
+                    int eq = line.LastIndexOf('=');
+                    if (eq < 0) continue;
+                    string name = line.Substring(0, eq), text = line.Substring(eq + 1);
+                    if (name.StartsWith("rgb|"))
                     {
-                        case "red": s.Red = v; break;
-                        case "green": s.Green = v; break;
-                        case "blue": s.Blue = v; break;
+                        string[] parts = text.Split(',');
+                        int r, g, b;
+                        if (parts.Length == 3 && int.TryParse(parts[0], out r) && int.TryParse(parts[1], out g) && int.TryParse(parts[2], out b))
+                            s.Rgb[name.Substring(4)] = new[] { r, g, b };
+                        continue;
+                    }
+                    int v;
+                    if (!int.TryParse(text, out v)) continue;
+                    switch (name)
+                    {
+                        case "red": LegacyRgb(s)[0] = v; break;
+                        case "green": LegacyRgb(s)[1] = v; break;
+                        case "blue": LegacyRgb(s)[2] = v; break;
                         case "hue": s.Hue = v; break;
                         case "saturation": s.Saturation = v; break;
                         case "night": s.Night = v; break;
@@ -297,16 +427,24 @@ namespace BrightlyTray
             return s;
         }
 
+        static int[] LegacyRgb(Settings s)
+        {
+            if (s.Legacy == null) s.Legacy = new[] { 100, 100, 100 };
+            return s.Legacy;
+        }
+
         public void Save()
         {
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
-                File.WriteAllLines(FilePath, new[]
+                var lines = new List<string>
                 {
-                    "red=" + Red, "green=" + Green, "blue=" + Blue, "hue=" + Hue, "saturation=" + Saturation,
+                    "hue=" + Hue, "saturation=" + Saturation,
                     "night=" + Night, "warmth=" + Warmth, "start=" + Start, "end=" + End
-                });
+                };
+                foreach (var kv in Rgb) lines.Add("rgb|" + kv.Key + "=" + kv.Value[0] + "," + kv.Value[1] + "," + kv.Value[2]);
+                Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+                File.WriteAllLines(FilePath, lines);
             }
             catch { }
         }
@@ -1258,6 +1396,9 @@ namespace BrightlyTray
             {
                 labels[i] = Ui.Text(items[i], 13, Palette.Dim, FontWeights.Normal);
                 labels[i].HorizontalAlignment = HorizontalAlignment.Center;
+                // Long monitor names get cut off with "..." when several share the row.
+                labels[i].TextTrimming = TextTrimming.CharacterEllipsis;
+                labels[i].Margin = new Thickness(6, 0, 6, 0);
                 SetColumn(labels[i], i);
                 Children.Add(labels[i]);
             }
@@ -1496,21 +1637,23 @@ namespace BrightlyTray
         public DateTime HiddenAt = DateTime.MinValue;
         public event Action<int> HotkeyPressed;
         public event Action ThemeChanged;
+        public event Action<int> MonitorPicked; // index into the monitor list, or -1 for all monitors
 
-        readonly string monitorName;
         readonly IntPtr hwnd;
         readonly TranslateTransform slide = new TranslateTransform();
         readonly ScaleTransform zoom = new ScaleTransform(1, 1);
         Grid root;
-        Border statusDot;
-        TextBlock statusText;
+        Border statusDot, pickerHost;
+        TextBlock titleText, statusText;
         UIElement[] pages;
         int tab;
-        bool connected = true;
+        string[] monitorNames = new string[0];
+        int monitorIndex = -1;
+        bool statusOk = true;
+        string statusMessage = "";
 
-        public Popup(string monitorName)
+        public Popup()
         {
-            this.monitorName = monitorName;
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
             Background = Brushes.Transparent;
@@ -1564,6 +1707,9 @@ namespace BrightlyTray
         {
             var content = new StackPanel { Margin = new Thickness(18, 18, 18, 14) };
             content.Children.Add(Header());
+            pickerHost = new Border();
+            content.Children.Add(pickerHost);
+            FillPicker();
             content.Children.Add(Hero());
 
             var tabs = new Segmented(true, "Color", "Night light") { Margin = new Thickness(0, 12, 0, 12) };
@@ -1626,7 +1772,9 @@ namespace BrightlyTray
             };
             grid.Children.Add(badge);
             var text = new StackPanel { Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
-            text.Children.Add(Ui.Text(monitorName, 16, Palette.Text, FontWeights.SemiBold));
+            titleText = Ui.Text(HeaderTitle(), 16, Palette.Text, FontWeights.SemiBold);
+            titleText.TextTrimming = TextTrimming.CharacterEllipsis;
+            text.Children.Add(titleText);
             var status = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 1, 0, 0) };
             statusDot = new Border { Width = 7, Height = 7, CornerRadius = new CornerRadius(3.5), Margin = new Thickness(0, 1, 6, 0) };
             statusText = Ui.Text("", 11, Palette.Dim, FontWeights.Normal);
@@ -1635,17 +1783,56 @@ namespace BrightlyTray
             text.Children.Add(status);
             Grid.SetColumn(text, 1);
             grid.Children.Add(text);
-            SetConnected(connected);
+            ShowStatus();
             return grid;
         }
 
-        public void SetConnected(bool ok)
+        string HeaderTitle()
         {
-            connected = ok;
-            Color c = ok ? Palette.Good : Palette.Bad;
+            if (monitorNames.Length == 0) return "No monitor found";
+            if (monitorNames.Length == 1) return monitorNames[0];
+            return monitorIndex < 0 ? "All monitors" : monitorNames[monitorIndex];
+        }
+
+        // With two or more monitors: "All", then one segment per monitor.
+        void FillPicker()
+        {
+            if (monitorNames.Length < 2) { pickerHost.Child = null; return; }
+            var items = new string[monitorNames.Length + 1];
+            items[0] = "All";
+            monitorNames.CopyTo(items, 1);
+            var picker = new Segmented(false, items) { Margin = new Thickness(0, 0, 0, 12) };
+            picker.SetSilently(monitorIndex + 1);
+            picker.Changed += delegate(int i)
+            {
+                monitorIndex = i - 1;
+                titleText.Text = HeaderTitle();
+                if (MonitorPicked != null) MonitorPicked(monitorIndex);
+            };
+            pickerHost.Child = picker;
+        }
+
+        public void SetMonitors(string[] names, int index)
+        {
+            monitorNames = names;
+            monitorIndex = names.Length > 1 ? index : -1;
+            titleText.Text = HeaderTitle();
+            FillPicker();
+        }
+
+        public void SetStatus(bool ok, string message)
+        {
+            statusOk = ok;
+            statusMessage = message;
+            ShowStatus();
+        }
+
+        void ShowStatus()
+        {
+            Color c = statusOk ? Palette.Good : Palette.Bad;
             statusDot.Background = Palette.Brush(c);
             statusDot.Effect = Palette.Glow(c, 8, 0.9);
-            statusText.Text = ok ? "Connected over DDC/CI" : "Monitor not responding";
+            statusText.Text = statusMessage;
         }
 
         UIElement Hero()
@@ -1899,6 +2086,14 @@ namespace BrightlyTray
         const string RunName = "Brightly";
         const double FadeMinutes = 20;
 
+        class ScanResult
+        {
+            public List<Monitors.Info> List;
+            public int Seen;
+            public readonly Dictionary<string, int> Bright = new Dictionary<string, int>(), Contrast = new Dictionary<string, int>();
+            public readonly Dictionary<string, int[]> Rgb = new Dictionary<string, int[]>();
+        }
+
         readonly Monitors mons = new Monitors();
         readonly DdcQueue ddc;
         readonly Settings settings;
@@ -1907,31 +2102,26 @@ namespace BrightlyTray
         readonly WF.ToolStripMenuItem[] nightItems = new WF.ToolStripMenuItem[3];
         readonly DispatcherTimer fade = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         readonly DispatcherTimer schedule = new DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
+        readonly DispatcherTimer rescan = new DispatcherTimer();
+        readonly Dictionary<string, int> bright = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, int> contr = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
+        List<Monitors.Info> monitors = new List<Monitors.Info>();
+        string selected; // monitor key the panel controls, or null for all of them
+        int seen, rescanRetries;
+        bool scanning, scanAgain;
         double strength, target; // night light, 0 = off, 1 = full warmth
-        int brightness = 50, contrast = 75;
         bool magOn, magWarned;
 
         public Controller()
         {
-            mons.Refresh();
             ddc = new DdcQueue(mons);
             settings = Settings.Load();
 
-            if (!settings.Exists)
-            {
-                // First run: adopt whatever color the monitor is set to now.
-                double r = mons.Get(Vcp.Red), g = mons.Get(Vcp.Green), b = mons.Get(Vcp.Blue);
-                if (r >= 0) settings.Red = (int)Math.Round(r * 100);
-                if (g >= 0) settings.Green = (int)Math.Round(g * 100);
-                if (b >= 0) settings.Blue = (int)Math.Round(b * 100);
-                settings.Save();
-            }
-            ReadHardwareValues();
-
-            popup = new Popup(MonitorName());
+            popup = new Popup();
             popup.HotkeyPressed += OnHotkey;
             popup.ThemeChanged += RefreshTheme;
+            popup.MonitorPicked += PickMonitor;
             popup.IsVisibleChanged += delegate { if (!popup.IsVisible) settings.Save(); };
             Wire();
 
@@ -1942,19 +2132,107 @@ namespace BrightlyTray
             fade.Tick += delegate { FadeStep(); };
             schedule.Tick += delegate { UpdateTarget(); popup.Timeline.InvalidateVisual(); };
             schedule.Start();
+            rescan.Tick += delegate { rescan.Stop(); Rescan(); };
 
-            SystemEvents.DisplaySettingsChanged += delegate { Reconnect(); };
+            // These can arrive on another thread, so hop over to the UI thread.
+            SystemEvents.DisplaySettingsChanged += delegate { popup.Dispatcher.BeginInvoke(new Action(DisplaysChanged)); };
             SystemEvents.PowerModeChanged += delegate(object s, PowerModeChangedEventArgs e)
             {
-                if (e.Mode == PowerModes.Resume) Reconnect();
+                if (e.Mode == PowerModes.Resume) popup.Dispatcher.BeginInvoke(new Action(DisplaysChanged));
             };
 
-            PushGains();
+            ApplyScan(Scan(new HashSet<string>(settings.Rgb.Keys, StringComparer.OrdinalIgnoreCase)));
             ApplyEffect();
             UpdateTarget();
+            if (monitors.Count == 0) WaitForMonitor();
+        }
 
-            popup.SetConnected(mons.Count > 0);
-            if (mons.Count == 0) WaitForMonitor();
+        // Re-enumerates monitors and reads their current levels. Safe to run off the UI thread.
+        ScanResult Scan(HashSet<string> knownColors)
+        {
+            mons.Refresh();
+            var r = new ScanResult { List = mons.List(), Seen = mons.Seen };
+            byte[] channels = { Vcp.Red, Vcp.Green, Vcp.Blue };
+            foreach (var m in r.List)
+            {
+                double b = mons.Get(m.Key, Vcp.Brightness), c = mons.Get(m.Key, Vcp.Contrast);
+                if (b >= 0) r.Bright[m.Key] = (int)Math.Round(b * 100);
+                if (c >= 0) r.Contrast[m.Key] = (int)Math.Round(c * 100);
+                if (knownColors.Contains(m.Key)) continue;
+                // A monitor seen for the first time keeps the colors it already has.
+                var rgb = new int[3];
+                for (int i = 0; i < 3; i++)
+                {
+                    double v = mons.Get(m.Key, channels[i]);
+                    rgb[i] = v >= 0 ? (int)Math.Round(v * 100) : 100;
+                }
+                r.Rgb[m.Key] = rgb;
+            }
+            return r;
+        }
+
+        async void Rescan()
+        {
+            if (scanning) { scanAgain = true; return; }
+            scanning = true;
+            var known = new HashSet<string>(settings.Rgb.Keys, StringComparer.OrdinalIgnoreCase);
+            ScanResult r = await Task.Run(() => Scan(known));
+            scanning = false;
+            ApplyScan(r);
+            if (scanAgain)
+            {
+                scanAgain = false;
+                Rescan();
+            }
+            else if (r.Seen > r.List.Count && rescanRetries < 3)
+            {
+                // A monitor that was just plugged in can take a few seconds to answer DDC/CI.
+                rescanRetries++;
+                ScheduleRescan(3);
+            }
+        }
+
+        void ScheduleRescan(double seconds)
+        {
+            rescan.Stop();
+            rescan.Interval = TimeSpan.FromSeconds(seconds);
+            rescan.Start();
+        }
+
+        // Windows sends several of these per plug or unplug, so wait for them to settle.
+        void DisplaysChanged()
+        {
+            rescanRetries = 0;
+            ScheduleRescan(2);
+        }
+
+        void ApplyScan(ScanResult r)
+        {
+            monitors = r.List;
+            seen = r.Seen;
+            bool changed = false;
+            if (settings.Legacy != null && monitors.Count > 0)
+            {
+                // Settings from before colors were per monitor apply to every monitor connected now.
+                foreach (var m in monitors) settings.Rgb[m.Key] = (int[])settings.Legacy.Clone();
+                settings.Legacy = null;
+                changed = true;
+            }
+            foreach (var kv in r.Rgb)
+            {
+                if (settings.Rgb.ContainsKey(kv.Key)) continue;
+                settings.Rgb[kv.Key] = kv.Value;
+                changed = true;
+            }
+            foreach (var kv in r.Bright) bright[kv.Key] = kv.Value;
+            foreach (var kv in r.Contrast) contr[kv.Key] = kv.Value;
+            if (IndexOf(selected) < 0) selected = null;
+
+            ShowMonitors();
+            ShowValues(false);
+            PushGains();
+            if (changed) settings.Save();
+            UpdateTooltip();
         }
 
         // At sign-in the monitor can take a while to answer DDC/CI, so keep trying for a minute before warning.
@@ -1964,41 +2242,89 @@ namespace BrightlyTray
             var retry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
             retry.Tick += delegate
             {
-                mons.Refresh();
-                if (mons.Count > 0)
-                {
-                    retry.Stop();
-                    ReadHardwareValues();
-                    popup.Brightness.Set(brightness, false);
-                    popup.Contrast.Set(contrast);
-                    PushGains();
-                    popup.SetConnected(true);
-                }
-                else if (++tries == 20)
+                if (monitors.Count > 0) { retry.Stop(); return; }
+                if (++tries > 20)
                 {
                     retry.Stop();
                     tray.ShowBalloonTip(5000, "Brightly", "No monitor answered over DDC/CI. Check that DDC/CI is on in the monitor's menu.", WF.ToolTipIcon.Warning);
+                    return;
                 }
+                Rescan();
             };
             retry.Start();
+        }
+
+        int IndexOf(string key)
+        {
+            for (int i = 0; i < monitors.Count; i++)
+                if (string.Equals(monitors[i].Key, key, StringComparison.OrdinalIgnoreCase)) return i;
+            return -1;
+        }
+
+        // Monitors the panel's controls apply to.
+        List<string> Targets()
+        {
+            var keys = new List<string>();
+            if (selected != null) keys.Add(selected);
+            else foreach (var m in monitors) keys.Add(m.Key);
+            return keys;
+        }
+
+        // The monitor whose values the panel shows: the picked one, or the leftmost when controlling all.
+        string ShownKey
+        {
+            get { return selected ?? (monitors.Count > 0 ? monitors[0].Key : null); }
+        }
+
+        int Level(Dictionary<string, int> levels, string key, int fallback)
+        {
+            int v;
+            return key != null && levels.TryGetValue(key, out v) ? v : fallback;
+        }
+
+        int[] RgbFor(string key)
+        {
+            int[] rgb;
+            if (!settings.Rgb.TryGetValue(key, out rgb)) settings.Rgb[key] = rgb = new[] { 100, 100, 100 };
+            return rgb;
+        }
+
+        void ShowMonitors()
+        {
+            var names = new string[monitors.Count];
+            for (int i = 0; i < names.Length; i++) names[i] = monitors[i].Name;
+            popup.SetMonitors(names, IndexOf(selected));
+
+            int count = monitors.Count;
+            string status;
+            if (count == 0) status = "Monitor not responding";
+            else if (seen > count) status = count + " of " + seen + " monitors answer DDC/CI";
+            else if (count == 1) status = "Connected over DDC/CI";
+            else status = count + " monitors connected over DDC/CI";
+            popup.SetStatus(count > 0, status);
+        }
+
+        void ShowValues(bool animate)
+        {
+            string key = ShownKey;
+            popup.Brightness.Set(Level(bright, key, 50), animate);
+            popup.Contrast.Set(Level(contr, key, 75));
+            int[] rgb = key != null ? RgbFor(key) : new[] { 100, 100, 100 };
+            popup.Red.Set(rgb[0]);
+            popup.Green.Set(rgb[1]);
+            popup.Blue.Set(rgb[2]);
         }
 
         // Connects a freshly built panel to the current values.
         void Wire()
         {
-            popup.Brightness.Set(brightness, false);
             popup.Brightness.Changed += SetBrightness;
-            popup.Contrast.Set(contrast);
-            popup.Contrast.Changed += delegate(int v) { contrast = v; ddc.Set(Vcp.Contrast, v / 100.0); };
-
-            popup.Red.Set(settings.Red);
-            popup.Green.Set(settings.Green);
-            popup.Blue.Set(settings.Blue);
+            popup.Contrast.Changed += SetContrast;
+            popup.Red.Changed += delegate(int v) { SetChannel(0, v); };
+            popup.Green.Changed += delegate(int v) { SetChannel(1, v); };
+            popup.Blue.Changed += delegate(int v) { SetChannel(2, v); };
             popup.Hue.Set(settings.Hue);
             popup.Saturation.Set(settings.Saturation);
-            popup.Red.Changed += delegate(int v) { settings.Red = v; PushGains(); };
-            popup.Green.Changed += delegate(int v) { settings.Green = v; PushGains(); };
-            popup.Blue.Changed += delegate(int v) { settings.Blue = v; PushGains(); };
             popup.Hue.Changed += delegate(int v) { settings.Hue = v; ApplyEffect(); };
             popup.Saturation.Changed += delegate(int v) { settings.Saturation = v; ApplyEffect(); };
             popup.Reset.Clicked += ResetColor;
@@ -2012,6 +2338,7 @@ namespace BrightlyTray
             popup.End.Set(settings.End);
             popup.Start.Changed += delegate(int m) { settings.Start = m; UpdateTarget(); };
             popup.End.Changed += delegate(int m) { settings.End = m; UpdateTarget(); };
+            ShowValues(false);
             UpdateNightUi();
         }
 
@@ -2026,7 +2353,7 @@ namespace BrightlyTray
             foreach (int v in new[] { 100, 75, 50, 25, 0 })
             {
                 int level = v;
-                levels.DropDownItems.Add(level + "%", null, delegate { SetBrightness(level); popup.Brightness.Set(level, true); });
+                levels.DropDownItems.Add(level + "%", null, delegate { SetAllBrightness(level); });
             }
             menu.Items.Add(levels);
             var night = new WF.ToolStripMenuItem("Night light");
@@ -2062,26 +2389,6 @@ namespace BrightlyTray
             }
         }
 
-        // Friendly monitor names ("HP 534pm") from the monitors' EDID, as Windows reports them.
-        static string MonitorName()
-        {
-            var names = new List<string>();
-            try
-            {
-                using (var search = new ManagementObjectSearcher(@"root\wmi", "SELECT UserFriendlyName FROM WmiMonitorID"))
-                    foreach (ManagementObject o in search.Get())
-                    {
-                        var chars = o["UserFriendlyName"] as ushort[];
-                        if (chars == null) continue;
-                        var sb = new StringBuilder();
-                        foreach (ushort c in chars) if (c != 0) sb.Append((char)c);
-                        if (sb.Length > 0) names.Add(sb.ToString().Trim());
-                    }
-            }
-            catch { }
-            return names.Count > 0 ? string.Join(", ", names.ToArray()) : "Display";
-        }
-
         void OnTrayClick(object sender, WF.MouseEventArgs e)
         {
             if (e.Button != WF.MouseButtons.Left) return;
@@ -2093,35 +2400,98 @@ namespace BrightlyTray
 
         void ShowPopup()
         {
-            ReadHardwareValues(); // picks up changes made with the monitor's own buttons
-            popup.Brightness.Set(brightness, false);
-            popup.Contrast.Set(contrast);
+            ReadLevels(ShownKey); // picks up changes made with the monitor's own buttons
+            ShowValues(false);
             popup.Timeline.InvalidateVisual();
             popup.ShowNear();
+            ReadOtherLevels();
         }
 
-        void ReadHardwareValues()
+        void ReadLevels(string key)
         {
-            double b = mons.Get(Vcp.Brightness), c = mons.Get(Vcp.Contrast);
-            if (b >= 0) brightness = (int)Math.Round(b * 100);
-            if (c >= 0) contrast = (int)Math.Round(c * 100);
+            if (key == null) return;
+            double b = mons.Get(key, Vcp.Brightness), c = mons.Get(key, Vcp.Contrast);
+            if (b >= 0) bright[key] = (int)Math.Round(b * 100);
+            if (c >= 0) contr[key] = (int)Math.Round(c * 100);
             UpdateTooltip();
+        }
+
+        // Refreshes the monitors the panel isn't showing in the background, so opening it stays quick.
+        async void ReadOtherLevels()
+        {
+            var keys = new List<string>();
+            foreach (var m in monitors) if (m.Key != ShownKey) keys.Add(m.Key);
+            if (keys.Count == 0) return;
+            var levels = await Task.Run(() =>
+            {
+                var found = new Dictionary<string, int>();
+                foreach (string k in keys)
+                {
+                    double b = mons.Get(k, Vcp.Brightness);
+                    if (b >= 0) found[k] = (int)Math.Round(b * 100);
+                }
+                return found;
+            });
+            foreach (var kv in levels) bright[kv.Key] = kv.Value;
+            UpdateTooltip();
+        }
+
+        void PickMonitor(int index)
+        {
+            selected = index >= 0 && index < monitors.Count ? monitors[index].Key : null;
+            ReadLevels(ShownKey);
+            ShowValues(true);
+        }
+
+        void SendBrightness(string key, int v)
+        {
+            bright[key] = Math.Max(0, Math.Min(100, v));
+            ddc.Set(key, Vcp.Brightness, bright[key] / 100.0);
         }
 
         void SetBrightness(int v)
         {
-            brightness = Math.Max(0, Math.Min(100, v));
-            ddc.Set(Vcp.Brightness, brightness / 100.0);
+            foreach (string k in Targets()) SendBrightness(k, v);
             UpdateTooltip();
+        }
+
+        void SetAllBrightness(int v)
+        {
+            foreach (var m in monitors) SendBrightness(m.Key, v);
+            popup.Brightness.Set(v, true);
+            UpdateTooltip();
+        }
+
+        // Hotkeys move every monitor from its own level, so a dimmer monitor stays dimmer.
+        void StepBrightness(int delta)
+        {
+            foreach (var m in monitors) SendBrightness(m.Key, Level(bright, m.Key, 50) + delta);
+            popup.Brightness.Set(Level(bright, ShownKey, 50), true);
+            UpdateTooltip();
+        }
+
+        void SetContrast(int v)
+        {
+            foreach (string k in Targets())
+            {
+                contr[k] = v;
+                ddc.Set(k, Vcp.Contrast, v / 100.0);
+            }
+        }
+
+        void SetChannel(int channel, int v)
+        {
+            foreach (string k in Targets())
+            {
+                RgbFor(k)[channel] = v;
+                PushGains(k);
+            }
         }
 
         void OnHotkey(int id)
         {
-            if (id == Popup.HotkeyUp || id == Popup.HotkeyDown)
-            {
-                SetBrightness(brightness + (id == Popup.HotkeyUp ? 10 : -10));
-                popup.Brightness.Set(brightness, true);
-            }
+            if (id == Popup.HotkeyUp) StepBrightness(10);
+            else if (id == Popup.HotkeyDown) StepBrightness(-10);
             else if (id == Popup.HotkeyNight) SetNight(target > 0 ? 0 : 1);
         }
 
@@ -2145,15 +2515,9 @@ namespace BrightlyTray
             }
         }
 
-        void Reconnect()
-        {
-            ddc.Refresh();
-            PushGains();
-        }
-
         void ResetColor()
         {
-            settings.Red = settings.Green = settings.Blue = 100;
+            foreach (string k in Targets()) settings.Rgb[k] = new[] { 100, 100, 100 };
             settings.Hue = 0;
             settings.Saturation = 100;
             popup.Red.Set(100);
@@ -2165,14 +2529,20 @@ namespace BrightlyTray
             ApplyEffect();
         }
 
-        // The monitor's RGB gains are the user's color settings scaled by the night light.
         void PushGains()
+        {
+            foreach (var m in monitors) PushGains(m.Key);
+        }
+
+        // A monitor's RGB gains are its own color settings scaled by the night light.
+        void PushGains(string key)
         {
             double r, g, b;
             ColorMath.NightFactors(strength, settings.Warmth, out r, out g, out b);
-            ddc.Set(Vcp.Red, settings.Red / 100.0 * r);
-            ddc.Set(Vcp.Green, settings.Green / 100.0 * g);
-            ddc.Set(Vcp.Blue, settings.Blue / 100.0 * b);
+            int[] rgb = RgbFor(key);
+            ddc.Set(key, Vcp.Red, rgb[0] / 100.0 * r);
+            ddc.Set(key, Vcp.Green, rgb[1] / 100.0 * g);
+            ddc.Set(key, Vcp.Blue, rgb[2] / 100.0 * b);
         }
 
         void ApplyEffect()
@@ -2251,9 +2621,23 @@ namespace BrightlyTray
         void UpdateTooltip()
         {
             if (tray == null) return;
-            string text = "Brightly\nBrightness " + brightness + "%";
-            if (target > 0) text += ", night light on";
-            tray.Text = text;
+            string text;
+            if (monitors.Count == 0) text = "Brightly\nNo monitor connected";
+            else
+            {
+                var levels = new List<string>();
+                bool same = true;
+                foreach (var m in monitors)
+                {
+                    int v = Level(bright, m.Key, 50);
+                    if (v != Level(bright, monitors[0].Key, 50)) same = false;
+                    levels.Add(v + "%");
+                }
+                text = "Brightly\nBrightness " + (same ? levels[0] : string.Join(", ", levels.ToArray()));
+                if (target > 0) text += ", night light on";
+            }
+            // The tray refuses tooltips longer than 63 characters.
+            tray.Text = text.Length > 63 ? text.Substring(0, 63) : text;
         }
 
         void Quit()
@@ -2261,10 +2645,14 @@ namespace BrightlyTray
             fade.Stop();
             schedule.Stop();
             settings.Save();
-            // Leave the monitor at the user's own colors rather than stuck warm.
-            mons.Set(Vcp.Red, settings.Red / 100.0);
-            mons.Set(Vcp.Green, settings.Green / 100.0);
-            mons.Set(Vcp.Blue, settings.Blue / 100.0);
+            // Leave each monitor at the user's own colors rather than stuck warm.
+            foreach (var m in monitors)
+            {
+                int[] rgb = RgbFor(m.Key);
+                mons.Set(m.Key, Vcp.Red, rgb[0] / 100.0);
+                mons.Set(m.Key, Vcp.Green, rgb[1] / 100.0);
+                mons.Set(m.Key, Vcp.Blue, rgb[2] / 100.0);
+            }
             ClearEffect();
             tray.Visible = false;
             tray.Dispose();

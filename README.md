@@ -13,6 +13,12 @@ Brightly is a Windows tray app that sets your monitor's brightness, contrast and
 
 Click the tray icon to open the panel. Right-click it for a quick menu.
 
+## More than one monitor
+
+With two or more monitors, the panel shows a row with "All" and a button for each monitor, named from the monitor itself and ordered left to right. "All" adjusts every monitor at once. Pick one to adjust it on its own; each monitor keeps its own brightness, contrast and color. The hotkeys raise or lower every monitor by 10% from its current level.
+
+The night light, hue and saturation always apply to every screen. Plugging a monitor in or out is picked up automatically.
+
 ## Requirements
 
 Windows 10 or 11. It runs on .NET Framework 4.8, which Windows already includes.
