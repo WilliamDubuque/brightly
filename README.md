@@ -19,6 +19,14 @@ With two or more monitors, the panel shows a row with "All" and a button for eac
 
 The night light, hue and saturation always apply to every screen. Plugging a monitor in or out is picked up automatically.
 
+## Matching monitors
+
+Two monitors rarely look the same, even at the same settings. Click **Calibrate** on the Color tab to line them up. Every monitor fills with the same test pattern (white, grays, pure colors, skin tones, near black). The leftmost monitor is the reference. The others each get a card with brightness, red, green and blue, and mid-tone sliders for each color; adjust them until the patterns look the same. Use the arrow keys to switch patterns, H to hide the cards, Enter to save and Esc to cancel.
+
+Saving links the monitors. While linked, moving brightness or color under "All" changes every monitor together and keeps them matched. Click **Linked** to turn that off and see the monitors without calibration.
+
+Red, green, blue and brightness are set in the monitor itself. The mid-tone changes are a gamma curve applied by Windows, so a game or app that sets its own curve can override them until you open the Brightly panel again. A screen without DDC/CI, like a laptop panel, can still be matched; its color is done entirely with the gamma curve.
+
 ## Requirements
 
 Windows 10 or 11. It runs on .NET Framework 4.8, which Windows already includes.

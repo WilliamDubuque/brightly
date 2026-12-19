@@ -25,6 +25,7 @@ using Microsoft.Win32;
 using D = System.Drawing;
 using D2 = System.Drawing.Drawing2D;
 using WF = System.Windows.Forms;
+using UniformGrid = System.Windows.Controls.Primitives.UniformGrid;
 
 namespace BrightlyTray
 {
@@ -102,6 +103,9 @@ namespace BrightlyTray
         [DllImport("user32.dll")] public static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool redraw);
         [DllImport("user32.dll")] static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
         [DllImport("gdi32.dll")] public static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int w, int h);
+        [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr CreateDC(string driver, string device, string output, IntPtr devMode);
+        [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] public static extern bool SetDeviceGammaRamp(IntPtr dc, ushort[] ramp);
 
         [DllImport("dxva2.dll")] public static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, out uint count);
         [DllImport("dxva2.dll")] public static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, uint count, [Out] PHYSICAL_MONITOR[] monitors);
@@ -135,18 +139,22 @@ namespace BrightlyTray
         public const byte Brightness = 0x10, Contrast = 0x12, Red = 0x16, Green = 0x18, Blue = 0x1A;
     }
 
-    // Every DDC/CI capable monitor, each addressed by a stable key. Values are fractions 0..1 of each monitor's own range.
+    // Every connected monitor, each addressed by a stable key. Monitors that don't answer DDC/CI are listed too
+    // (Ddc = false) so they can still be color matched in software. Values are fractions 0..1 of each monitor's own range.
     class Monitors
     {
         public class Info
         {
-            public string Key, Name;
+            public string Key, Name, Device;
+            public Native.RECT Bounds;
+            public bool Ddc;
         }
 
         class Mon
         {
-            public string Key, Name;
-            public int Left;
+            public string Key, Name, Device;
+            public Native.RECT Bounds;
+            public bool Ddc;
             public IntPtr Handle;
             public readonly Dictionary<byte, uint> Max = new Dictionary<byte, uint>();
             public readonly Dictionary<byte, uint> Last = new Dictionary<byte, uint>();
@@ -165,14 +173,18 @@ namespace BrightlyTray
             lock (sync)
             {
                 var list = new List<Info>();
-                foreach (var m in mons) list.Add(new Info { Key = m.Key, Name = m.Name });
+                foreach (var m in mons) list.Add(new Info { Key = m.Key, Name = m.Name, Device = m.Device, Bounds = m.Bounds, Ddc = m.Ddc });
                 return list;
             }
         }
 
-        public bool Contains(string key)
+        public bool HasDdc(string key)
         {
-            lock (sync) return Find(key) != null;
+            lock (sync)
+            {
+                var m = Find(key);
+                return m != null && m.Ddc;
+            }
         }
 
         public void Refresh()
@@ -198,23 +210,27 @@ namespace BrightlyTray
                     for (int i = 0; i < arr.Length; i++)
                     {
                         uint cur, max;
-                        if (!Native.GetVCPFeatureAndVCPFeatureReply(arr[i].hPhysicalMonitor, Vcp.Brightness, IntPtr.Zero, out cur, out max) || max == 0) continue;
+                        bool ddc = Native.GetVCPFeatureAndVCPFeatureReply(arr[i].hPhysicalMonitor, Vcp.Brightness, IntPtr.Zero, out cur, out max) && max > 0;
                         string instance = i < ids.Count ? Instance(ids[i]) : null;
                         string name;
                         if (instance == null || !names.TryGetValue(instance, out name)) name = null;
                         var m = new Mon
                         {
-                            Key = instance ?? info.szDevice + "#" + i, Name = name,
-                            Left = info.rcMonitor.Left + i, Handle = arr[i].hPhysicalMonitor
+                            Key = instance ?? info.szDevice + "#" + i, Name = name, Device = info.szDevice,
+                            Bounds = info.rcMonitor, Ddc = ddc, Handle = arr[i].hPhysicalMonitor
                         };
-                        m.Max[Vcp.Brightness] = max;
+                        if (ddc) m.Max[Vcp.Brightness] = max;
                         mons.Add(m);
                     }
                     return true;
                 }, IntPtr.Zero);
 
                 // Left to right, the way they sit on the desk.
-                mons.Sort(delegate(Mon a, Mon b) { return a.Left.CompareTo(b.Left); });
+                mons.Sort(delegate(Mon a, Mon b)
+                {
+                    int x = a.Bounds.Left.CompareTo(b.Bounds.Left);
+                    return x != 0 ? x : a.Bounds.Top.CompareTo(b.Bounds.Top);
+                });
                 var counts = new Dictionary<string, int>();
                 for (int i = 0; i < mons.Count; i++)
                 {
@@ -288,7 +304,7 @@ namespace BrightlyTray
             lock (sync)
             {
                 var m = Find(key);
-                if (m == null) return -1;
+                if (m == null || !m.Ddc) return -1;
                 m.Last.Remove(code);
                 uint cur, max;
                 if (!Native.GetVCPFeatureAndVCPFeatureReply(m.Handle, code, IntPtr.Zero, out cur, out max) || max == 0) return -1;
@@ -302,7 +318,7 @@ namespace BrightlyTray
             lock (sync)
             {
                 var m = Find(key);
-                if (m == null) return false;
+                if (m == null || !m.Ddc) return false;
                 uint max = MaxFor(m, code);
                 if (max == 0) return false;
                 uint v = (uint)Math.Round(Math.Max(0, Math.Min(1, fraction)) * max);
@@ -363,7 +379,7 @@ namespace BrightlyTray
                         if (target != null) pending.Remove(target);
                     }
                     if (target == null) break;
-                    if (!mons.Set(target.Item1, target.Item2, value) && mons.Contains(target.Item1))
+                    if (!mons.Set(target.Item1, target.Item2, value) && mons.HasDdc(target.Item1))
                     {
                         // Handles go stale after sleep or a cable replug; re-enumerate once and retry.
                         mons.Refresh();
@@ -374,14 +390,69 @@ namespace BrightlyTray
         }
     }
 
+    // Per-monitor gamma curves set through the graphics driver. Used for calibration, and for color on
+    // monitors without DDC/CI. Windows rejects curves that stray too far from a straight line.
+    static class GammaRamp
+    {
+        static readonly Dictionary<string, string> written = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        // gamma: exponent per channel (1 = unchanged, higher = lighter mid-tones). scale: 0..1 per channel.
+        public static bool Apply(string device, double[] gamma, double[] scale, bool force)
+        {
+            bool identity = true;
+            for (int c = 0; c < 3; c++) if (gamma[c] != 1 || scale[c] != 1) identity = false;
+            // Leave the curve alone if Brightly never changed it, so other software can use it.
+            if (identity && !written.ContainsKey(device)) return true;
+            string sig = string.Join(",", gamma[0], gamma[1], gamma[2], scale[0], scale[1], scale[2]);
+            string last;
+            if (!force && written.TryGetValue(device, out last) && last == sig) return true;
+
+            var ramp = new ushort[768];
+            for (int c = 0; c < 3; c++)
+                for (int i = 0; i < 256; i++)
+                {
+                    double v = Math.Pow(i / 255.0, 1 / gamma[c]) * scale[c];
+                    ramp[c * 256 + i] = (ushort)Math.Round(Math.Max(0, Math.Min(1, v)) * 65535);
+                }
+            IntPtr dc = Native.CreateDC("DISPLAY", device, null, IntPtr.Zero);
+            if (dc == IntPtr.Zero) return false;
+            bool ok = Native.SetDeviceGammaRamp(dc, ramp);
+            Native.DeleteDC(dc);
+            if (!ok) return false;
+            if (identity) written.Remove(device);
+            else written[device] = sig;
+            return true;
+        }
+
+        // Puts back a straight curve on every display Brightly changed.
+        public static void ResetAll()
+        {
+            var one = new[] { 1.0, 1.0, 1.0 };
+            foreach (string device in new List<string>(written.Keys)) Apply(device, one, one, true);
+        }
+
+        // Makes the next Apply write again, for when other software may have replaced the curve.
+        public static void Forget()
+        {
+            foreach (string device in new List<string>(written.Keys)) written[device] = "";
+        }
+    }
+
     class Settings
     {
         public int Hue = 0, Saturation = 100;
         public int Night = 0, Warmth = 50, Start = 21 * 60, End = 7 * 60;
         // Red, green and blue levels for each monitor, by monitor key.
         public readonly Dictionary<string, int[]> Rgb = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+        // Calibration for each monitor: red, green, blue gain (percent), red, green, blue gamma (x100),
+        // brightness offset from the reference monitor.
+        public readonly Dictionary<string, int[]> Cal = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+        // Whether calibration is applied and adjustments keep the monitors matched.
+        public bool Linked;
         // The single red/green/blue setting from before colors were stored per monitor.
         public int[] Legacy;
+
+        public static int[] NoCalibration() { return new[] { 100, 100, 100, 100, 100, 100, 0 }; }
 
         static string FilePath
         {
@@ -407,6 +478,15 @@ namespace BrightlyTray
                             s.Rgb[name.Substring(4)] = new[] { r, g, b };
                         continue;
                     }
+                    if (name.StartsWith("cal|"))
+                    {
+                        string[] parts = text.Split(',');
+                        var cal = new int[7];
+                        bool ok = parts.Length == 7;
+                        for (int i = 0; ok && i < 7; i++) ok = int.TryParse(parts[i], out cal[i]);
+                        if (ok) s.Cal[name.Substring(4)] = cal;
+                        continue;
+                    }
                     int v;
                     if (!int.TryParse(text, out v)) continue;
                     switch (name)
@@ -420,6 +500,7 @@ namespace BrightlyTray
                         case "warmth": s.Warmth = v; break;
                         case "start": s.Start = v; break;
                         case "end": s.End = v; break;
+                        case "linked": s.Linked = v != 0; break;
                     }
                 }
             }
@@ -440,9 +521,10 @@ namespace BrightlyTray
                 var lines = new List<string>
                 {
                     "hue=" + Hue, "saturation=" + Saturation,
-                    "night=" + Night, "warmth=" + Warmth, "start=" + Start, "end=" + End
+                    "night=" + Night, "warmth=" + Warmth, "start=" + Start, "end=" + End, "linked=" + (Linked ? 1 : 0)
                 };
                 foreach (var kv in Rgb) lines.Add("rgb|" + kv.Key + "=" + kv.Value[0] + "," + kv.Value[1] + "," + kv.Value[2]);
+                foreach (var kv in Cal) lines.Add("cal|" + kv.Key + "=" + string.Join(",", kv.Value));
                 Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
                 File.WriteAllLines(FilePath, lines);
             }
@@ -1638,6 +1720,7 @@ namespace BrightlyTray
         public event Action<int> HotkeyPressed;
         public event Action ThemeChanged;
         public event Action<int> MonitorPicked; // index into the monitor list, or -1 for all monitors
+        public event Action CalibrateClicked, LinkClicked;
 
         readonly IntPtr hwnd;
         readonly TranslateTransform slide = new TranslateTransform();
@@ -1650,6 +1733,8 @@ namespace BrightlyTray
         string[] monitorNames = new string[0];
         int monitorIndex = -1;
         bool statusOk = true;
+        bool canCalibrate, hasCalibration, linked;
+        StackPanel pillHost;
         string statusMessage = "";
 
         public Popup()
@@ -1820,6 +1905,34 @@ namespace BrightlyTray
             FillPicker();
         }
 
+        // Link and Calibrate only appear when there is more than one monitor to match.
+        void FillPills()
+        {
+            pillHost.Children.Clear();
+            if (hasCalibration)
+            {
+                var link = Ui.Pill("", linked ? "Linked" : "Link");
+                if (linked) link.SetColors(Palette.Alpha(Palette.Accent, 0.22), Palette.Alpha(Palette.Accent, 0.34));
+                link.Clicked += delegate { if (LinkClicked != null) LinkClicked(); };
+                pillHost.Children.Add(link);
+            }
+            if (canCalibrate)
+            {
+                var calibrate = Ui.Pill("", "Calibrate");
+                calibrate.Clicked += delegate { if (CalibrateClicked != null) CalibrateClicked(); };
+                pillHost.Children.Add(calibrate);
+            }
+            pillHost.Children.Add(Reset);
+        }
+
+        public void SetCalibration(bool can, bool has, bool isLinked)
+        {
+            canCalibrate = can;
+            hasCalibration = has;
+            linked = isLinked;
+            FillPills();
+        }
+
         public void SetStatus(bool ok, string message)
         {
             statusOk = ok;
@@ -1859,8 +1972,9 @@ namespace BrightlyTray
             var head = new Grid { Margin = new Thickness(2, 0, 0, 4) };
             head.Children.Add(Ui.Caption("Picture", Palette.Dim));
             Reset = Ui.Pill("", "Reset");
-            Reset.HorizontalAlignment = HorizontalAlignment.Right;
-            head.Children.Add(Reset);
+            pillHost = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            head.Children.Add(pillHost);
+            FillPills();
             panel.Children.Add(head);
 
             Red = new Bar("Red", 0, 100, 100, Percent) { FillFrom = Palette.Rgb(0x6B1D2B), FillTo = Palette.Rgb(0xFF4D6D) };
@@ -2006,6 +2120,232 @@ namespace BrightlyTray
         }
     }
 
+    // Fullscreen test pattern on one monitor during calibration. The leftmost monitor is the reference;
+    // every other monitor gets a card for nudging its colors until it looks the same.
+    class CalibrationWindow : Window
+    {
+        public static readonly string[] Patterns =
+        {
+            "White", "Light gray", "Mid gray", "Dark gray", "Gray steps", "Red", "Green", "Blue",
+            "Color bars", "Skin tones", "Near black"
+        };
+
+        public event Action<int> PatternStep; // -1 or +1
+        public event Action Saved, Cancelled, ColorChanged;
+        public event Action<int> BrightnessChanged;
+        public bool IsClosed;
+
+        readonly int[] cal;
+        readonly Border patternHost = new Border();
+        readonly TextBlock patternName;
+        readonly UIElement[] overlays;
+
+        public CalibrationWindow(Monitors.Info screen, bool reference, int[] cal, int brightness)
+        {
+            this.cal = cal;
+            Title = "Brightly calibration";
+            WindowStyle = WindowStyle.None;
+            ResizeMode = ResizeMode.NoResize;
+            Topmost = true;
+            ShowInTaskbar = false;
+            Background = Brushes.Black;
+            UseLayoutRounding = true;
+            FocusVisualStyle = null;
+
+            // Start inside the right monitor, then maximize to fill it.
+            IntPtr hwnd = new WindowInteropHelper(this).EnsureHandle();
+            Matrix m = HwndSource.FromHwnd(hwnd).CompositionTarget.TransformToDevice;
+            Left = (screen.Bounds.Left + 40) / m.M11;
+            Top = (screen.Bounds.Top + 40) / m.M22;
+            Width = 400;
+            Height = 300;
+            Loaded += delegate { WindowState = WindowState.Maximized; Activate(); Focus(); };
+
+            var root = new Grid();
+            root.Children.Add(patternHost);
+
+            // Top left: which monitor this is and which pattern is showing.
+            var nav = new StackPanel { Orientation = Orientation.Horizontal };
+            var prev = Ui.Step("", 30);
+            var next = Ui.Step("", 30);
+            prev.Clicked += delegate { if (PatternStep != null) PatternStep(-1); };
+            next.Clicked += delegate { if (PatternStep != null) PatternStep(1); };
+            patternName = Ui.Text("", 13, Palette.Text, FontWeights.SemiBold);
+            patternName.MinWidth = 90;
+            patternName.TextAlignment = TextAlignment.Center;
+            nav.Children.Add(prev);
+            nav.Children.Add(patternName);
+            nav.Children.Add(next);
+            var info = new StackPanel();
+            info.Children.Add(Ui.Text(screen.Name, 16, Palette.Text, FontWeights.SemiBold));
+            var role = Ui.Text(reference ? "Reference. Match the other monitors to this one." : "Adjust until it matches the reference.", 12, Palette.Dim, FontWeights.Normal);
+            role.Margin = new Thickness(0, 2, 0, 8);
+            info.Children.Add(role);
+            info.Children.Add(nav);
+            var label = Panel(info);
+            label.HorizontalAlignment = HorizontalAlignment.Left;
+            label.VerticalAlignment = VerticalAlignment.Top;
+            label.Margin = new Thickness(24);
+            root.Children.Add(label);
+
+            // Bottom right: the controls.
+            var controls = new StackPanel { Width = 320 };
+            if (screen.Ddc)
+            {
+                var level = new Bar("Brightness", 0, 100, brightness, Percent) { Margin = new Thickness(0, 0, 0, 8) };
+                level.Changed += delegate(int v) { if (BrightnessChanged != null) BrightnessChanged(v); };
+                controls.Children.Add(level);
+            }
+            if (!reference)
+            {
+                string[] names = { "Red", "Green", "Blue" };
+                Color[] from = { Palette.Rgb(0x6B1D2B), Palette.Rgb(0x145C3F), Palette.Rgb(0x1B3A7A) };
+                Color[] to = { Palette.Rgb(0xFF4D6D), Palette.Rgb(0x3DE09A), Palette.Rgb(0x4DA3FF) };
+                for (int i = 0; i < 3; i++)
+                {
+                    int c = i;
+                    var gain = new Bar(names[i], 50, 150, cal[c], Percent) { FillFrom = from[i], FillTo = to[i], Default = 100 };
+                    gain.Changed += delegate(int v) { cal[c] = v; Changed(); };
+                    controls.Children.Add(gain);
+                }
+                var caption = Ui.Caption("Mid-tones", Palette.Dim);
+                caption.Margin = new Thickness(2, 10, 0, 2);
+                controls.Children.Add(caption);
+                for (int i = 0; i < 3; i++)
+                {
+                    int c = i;
+                    var mid = new Bar(names[i], -30, 40, cal[3 + c] - 100, Signed) { Origin = 0, Default = 0, FillFrom = from[i], FillTo = to[i] };
+                    mid.Changed += delegate(int v) { cal[3 + c] = 100 + v; Changed(); };
+                    controls.Children.Add(mid);
+                }
+            }
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 10, 0, 0) };
+            var cancel = Ui.Pill("", "Cancel");
+            var save = Ui.Pill("", "Save");
+            save.SetColors(Palette.Alpha(Palette.Accent, 0.25), Palette.Alpha(Palette.Accent, 0.38));
+            save.Margin = new Thickness(6, 0, 0, 0);
+            cancel.Clicked += delegate { if (Cancelled != null) Cancelled(); };
+            save.Clicked += delegate { if (Saved != null) Saved(); };
+            buttons.Children.Add(cancel);
+            buttons.Children.Add(save);
+            controls.Children.Add(buttons);
+            var hint = Ui.Text("Arrow keys change the pattern. H hides these cards. Enter saves, Esc cancels.", 11, Palette.Faint, FontWeights.Normal);
+            hint.TextWrapping = TextWrapping.Wrap;
+            hint.Margin = new Thickness(2, 10, 0, 0);
+            controls.Children.Add(hint);
+            var card = Panel(controls);
+            card.HorizontalAlignment = HorizontalAlignment.Right;
+            card.VerticalAlignment = VerticalAlignment.Bottom;
+            card.Margin = new Thickness(24);
+            root.Children.Add(card);
+
+            overlays = new UIElement[] { label, card };
+            TextOptions.SetTextFormattingMode(root, TextFormattingMode.Display);
+            Content = root;
+        }
+
+        void Changed() { if (ColorChanged != null) ColorChanged(); }
+
+        static string Percent(int v) { return v + "%"; }
+        static string Signed(int v) { return v > 0 ? "+" + v : v.ToString(); }
+
+        // Solid card so the controls stay readable on top of any pattern.
+        static Border Panel(UIElement child)
+        {
+            return new Border
+            {
+                Child = child, Padding = new Thickness(18, 16, 18, 14), CornerRadius = new CornerRadius(18),
+                Background = Palette.Brush(Palette.Light ? Palette.Rgb(0xF4F5F8) : Palette.Rgb(0x15181F)),
+                BorderBrush = Palette.Brush(Palette.CardStroke), BorderThickness = new Thickness(1)
+            };
+        }
+
+        public void ShowPattern(int index)
+        {
+            patternHost.Child = Pattern(index);
+            patternName.Text = Patterns[index];
+        }
+
+        static Border Solid(Color c) { return new Border { Background = new SolidColorBrush(c) }; }
+        static Color Gray(int v) { return Color.FromRgb((byte)v, (byte)v, (byte)v); }
+
+        static UIElement Row(params Color[] colors)
+        {
+            var grid = new Grid();
+            for (int i = 0; i < colors.Length; i++)
+            {
+                grid.ColumnDefinitions.Add(new ColumnDefinition());
+                var cell = Solid(colors[i]);
+                Grid.SetColumn(cell, i);
+                grid.Children.Add(cell);
+            }
+            return grid;
+        }
+
+        static UIElement Pattern(int index)
+        {
+            switch (index)
+            {
+                case 0: return Solid(Gray(255));
+                case 1: return Solid(Gray(191));
+                case 2: return Solid(Gray(128));
+                case 3: return Solid(Gray(64));
+                case 4:
+                {
+                    var steps = new Color[11];
+                    for (int i = 0; i < 11; i++) steps[i] = Gray((int)Math.Round(i * 25.5));
+                    return Row(steps);
+                }
+                case 5: return Solid(Color.FromRgb(255, 0, 0));
+                case 6: return Solid(Color.FromRgb(0, 255, 0));
+                case 7: return Solid(Color.FromRgb(0, 0, 255));
+                case 8:
+                    return Row(Color.FromRgb(255, 0, 0), Color.FromRgb(255, 255, 0), Color.FromRgb(0, 255, 0),
+                        Color.FromRgb(0, 255, 255), Color.FromRgb(0, 0, 255), Color.FromRgb(255, 0, 255));
+                case 9:
+                {
+                    // Skin tones on mid gray, where small color shifts are easiest to notice.
+                    int[] tones = { 0xFFDBAC, 0xF1C27D, 0xE0AC69, 0xC68642, 0x8D5524, 0x5C3A21 };
+                    var row = new UniformGrid { Rows = 1, Margin = new Thickness(80, 0, 80, 0), VerticalAlignment = VerticalAlignment.Center, Height = 260 };
+                    foreach (int t in tones) row.Children.Add(new Border { Background = new SolidColorBrush(Palette.Rgb(t)), Margin = new Thickness(10), CornerRadius = new CornerRadius(12) });
+                    return new Border { Background = new SolidColorBrush(Gray(128)), Child = row };
+                }
+                default:
+                {
+                    // Near black: squares just above black. On a well matched pair the same squares disappear on both.
+                    int[] levels = { 2, 4, 6, 8, 12, 16, 20, 26 };
+                    var row = new UniformGrid { Rows = 1, Margin = new Thickness(80, 0, 80, 0), VerticalAlignment = VerticalAlignment.Center, Height = 200 };
+                    foreach (int v in levels) row.Children.Add(new Border { Background = new SolidColorBrush(Gray(v)), Margin = new Thickness(10) });
+                    return new Border { Background = Brushes.Black, Child = row };
+                }
+            }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.Handled) return;
+            switch (e.Key)
+            {
+                case Key.Left: if (PatternStep != null) PatternStep(-1); break;
+                case Key.Right: if (PatternStep != null) PatternStep(1); break;
+                case Key.Enter: if (Saved != null) Saved(); break;
+                case Key.Escape: if (Cancelled != null) Cancelled(); break;
+                case Key.H:
+                    foreach (var o in overlays) o.Visibility = o.Visibility == Visibility.Visible ? Visibility.Hidden : Visibility.Visible;
+                    break;
+                default: return;
+            }
+            e.Handled = true;
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            IsClosed = true;
+            base.OnClosed(e);
+        }
+    }
+
     // Themed tray menu (WinForms, since WPF has no tray icon).
     class MenuRenderer : WF.ToolStripRenderer
     {
@@ -2106,12 +2446,17 @@ namespace BrightlyTray
         readonly Dictionary<string, int> bright = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, int> contr = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
-        List<Monitors.Info> monitors = new List<Monitors.Info>();
+        readonly List<CalibrationWindow> calWindows = new List<CalibrationWindow>();
+
+        List<Monitors.Info> screens = new List<Monitors.Info>(); // every monitor, left to right
+        List<Monitors.Info> monitors = new List<Monitors.Info>(); // the ones that answer DDC/CI
         string selected; // monitor key the panel controls, or null for all of them
-        int seen, rescanRetries;
-        bool scanning, scanAgain;
+        int seen, rescanRetries, pattern;
+        bool scanning, scanAgain, calibrating, endingCalibration;
         double strength, target; // night light, 0 = off, 1 = full warmth
-        bool magOn, magWarned;
+        bool magOn, magWarned, gammaWarned;
+        Dictionary<string, int[]> calBackup;
+        Dictionary<string, int> brightBackup;
 
         public Controller()
         {
@@ -2122,6 +2467,8 @@ namespace BrightlyTray
             popup.HotkeyPressed += OnHotkey;
             popup.ThemeChanged += RefreshTheme;
             popup.MonitorPicked += PickMonitor;
+            popup.CalibrateClicked += StartCalibration;
+            popup.LinkClicked += ToggleLinked;
             popup.IsVisibleChanged += delegate { if (!popup.IsVisible) settings.Save(); };
             Wire();
 
@@ -2184,7 +2531,7 @@ namespace BrightlyTray
                 scanAgain = false;
                 Rescan();
             }
-            else if (r.Seen > r.List.Count && rescanRetries < 3)
+            else if (r.List.Exists(delegate(Monitors.Info m) { return !m.Ddc; }) && rescanRetries < 3)
             {
                 // A monitor that was just plugged in can take a few seconds to answer DDC/CI.
                 rescanRetries++;
@@ -2202,13 +2549,16 @@ namespace BrightlyTray
         // Windows sends several of these per plug or unplug, so wait for them to settle.
         void DisplaysChanged()
         {
+            // The patterns would land on the wrong screens, so stop calibrating.
+            if (calibrating) CancelCalibration();
             rescanRetries = 0;
             ScheduleRescan(2);
         }
 
         void ApplyScan(ScanResult r)
         {
-            monitors = r.List;
+            screens = r.List;
+            monitors = r.List.FindAll(delegate(Monitors.Info m) { return m.Ddc; });
             seen = r.Seen;
             bool changed = false;
             if (settings.Legacy != null && monitors.Count > 0)
@@ -2289,11 +2639,51 @@ namespace BrightlyTray
             return rgb;
         }
 
+        Monitors.Info ScreenFor(string key)
+        {
+            foreach (var s in screens) if (string.Equals(s.Key, key, StringComparison.OrdinalIgnoreCase)) return s;
+            return null;
+        }
+
+        bool HasCalibration()
+        {
+            foreach (var s in screens) if (settings.Cal.ContainsKey(s.Key)) return true;
+            return false;
+        }
+
+        // True when the monitors are calibrated and locked together.
+        bool Matched { get { return settings.Linked && HasCalibration(); } }
+
+        // The calibration to apply to a monitor right now: its own while linked or calibrating, otherwise none.
+        int[] CalibrationFor(string key)
+        {
+            int[] cal;
+            if ((Matched || calibrating) && settings.Cal.TryGetValue(key, out cal)) return cal;
+            return Settings.NoCalibration();
+        }
+
+        // How much brighter or dimmer a monitor runs than the reference to look the same.
+        int Offset(string key)
+        {
+            int[] cal;
+            return Matched && key != null && settings.Cal.TryGetValue(key, out cal) ? cal[6] : 0;
+        }
+
+        // Monitors color changes apply to. Linked, "All" also covers screens without DDC/CI.
+        List<string> ColorTargets()
+        {
+            if (selected != null || !Matched) return Targets();
+            var keys = new List<string>();
+            foreach (var s in screens) keys.Add(s.Key);
+            return keys;
+        }
+
         void ShowMonitors()
         {
             var names = new string[monitors.Count];
             for (int i = 0; i < names.Length; i++) names[i] = monitors[i].Name;
             popup.SetMonitors(names, IndexOf(selected));
+            popup.SetCalibration(screens.Count > 1, HasCalibration(), Matched);
 
             int count = monitors.Count;
             string status;
@@ -2301,6 +2691,7 @@ namespace BrightlyTray
             else if (seen > count) status = count + " of " + seen + " monitors answer DDC/CI";
             else if (count == 1) status = "Connected over DDC/CI";
             else status = count + " monitors connected over DDC/CI";
+            if (Matched) status += ", colors linked";
             popup.SetStatus(count > 0, status);
         }
 
@@ -2400,8 +2791,12 @@ namespace BrightlyTray
 
         void ShowPopup()
         {
+            if (calibrating) return;
             ReadLevels(ShownKey); // picks up changes made with the monitor's own buttons
             ShowValues(false);
+            // Games and other apps can replace the gamma curves, so put Brightly's back.
+            GammaRamp.Forget();
+            PushGains();
             popup.Timeline.InvalidateVisual();
             popup.ShowNear();
             ReadOtherLevels();
@@ -2451,14 +2846,20 @@ namespace BrightlyTray
 
         void SetBrightness(int v)
         {
-            foreach (string k in Targets()) SendBrightness(k, v);
+            if (selected == null && Matched)
+            {
+                // Linked: the dial sets the shown monitor, and the others follow with their calibrated offsets.
+                int reference = v - Offset(ShownKey);
+                foreach (var m in monitors) SendBrightness(m.Key, reference + Offset(m.Key));
+            }
+            else foreach (string k in Targets()) SendBrightness(k, v);
             UpdateTooltip();
         }
 
         void SetAllBrightness(int v)
         {
-            foreach (var m in monitors) SendBrightness(m.Key, v);
-            popup.Brightness.Set(v, true);
+            foreach (var m in monitors) SendBrightness(m.Key, v + Offset(m.Key));
+            popup.Brightness.Set(Level(bright, ShownKey, v), true);
             UpdateTooltip();
         }
 
@@ -2481,7 +2882,7 @@ namespace BrightlyTray
 
         void SetChannel(int channel, int v)
         {
-            foreach (string k in Targets())
+            foreach (string k in ColorTargets())
             {
                 RgbFor(k)[channel] = v;
                 PushGains(k);
@@ -2517,7 +2918,7 @@ namespace BrightlyTray
 
         void ResetColor()
         {
-            foreach (string k in Targets()) settings.Rgb[k] = new[] { 100, 100, 100 };
+            foreach (string k in ColorTargets()) settings.Rgb[k] = new[] { 100, 100, 100 };
             settings.Hue = 0;
             settings.Saturation = 100;
             popup.Red.Set(100);
@@ -2531,22 +2932,135 @@ namespace BrightlyTray
 
         void PushGains()
         {
-            foreach (var m in monitors) PushGains(m.Key);
+            foreach (var s in screens) PushGains(s.Key);
         }
 
-        // A monitor's RGB gains are its own color settings scaled by the night light.
+        // A monitor's color is its own RGB settings, times its calibration, times the night light.
+        // Monitors with DDC/CI get that as hardware gains; others get it folded into their gamma curve.
         void PushGains(string key)
         {
+            var screen = ScreenFor(key);
+            if (screen == null) return;
             double r, g, b;
-            ColorMath.NightFactors(strength, settings.Warmth, out r, out g, out b);
-            int[] rgb = RgbFor(key);
-            ddc.Set(key, Vcp.Red, rgb[0] / 100.0 * r);
-            ddc.Set(key, Vcp.Green, rgb[1] / 100.0 * g);
-            ddc.Set(key, Vcp.Blue, rgb[2] / 100.0 * b);
+            // Calibration patterns are judged with the night light out of the way.
+            ColorMath.NightFactors(calibrating ? 0 : strength, settings.Warmth, out r, out g, out b);
+            int[] rgb = RgbFor(key), cal = CalibrationFor(key);
+            double[] gains = { rgb[0] / 100.0 * cal[0] / 100.0 * r, rgb[1] / 100.0 * cal[1] / 100.0 * g, rgb[2] / 100.0 * cal[2] / 100.0 * b };
+            double[] gamma = { cal[3] / 100.0, cal[4] / 100.0, cal[5] / 100.0 };
+            double[] scale = { 1, 1, 1 };
+            if (screen.Ddc)
+            {
+                ddc.Set(key, Vcp.Red, gains[0]);
+                ddc.Set(key, Vcp.Green, gains[1]);
+                ddc.Set(key, Vcp.Blue, gains[2]);
+            }
+            else for (int i = 0; i < 3; i++) scale[i] = Math.Min(1, gains[i]);
+            if (!GammaRamp.Apply(screen.Device, gamma, scale, false) && !gammaWarned)
+            {
+                gammaWarned = true;
+                tray.ShowBalloonTip(5000, "Brightly", "Windows refused the color curve for " + screen.Name + ". Try smaller mid-tone changes.", WF.ToolTipIcon.Warning);
+            }
+        }
+
+        void StartCalibration()
+        {
+            if (calibrating || screens.Count < 2) return;
+            popup.HideNow();
+            calibrating = true;
+            calBackup = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in settings.Cal) calBackup[kv.Key] = (int[])kv.Value.Clone();
+            brightBackup = new Dictionary<string, int>(bright, StringComparer.OrdinalIgnoreCase);
+            // The reference is the leftmost monitor and is never adjusted itself.
+            settings.Cal[screens[0].Key] = Settings.NoCalibration();
+            foreach (var s in screens) if (!settings.Cal.ContainsKey(s.Key)) settings.Cal[s.Key] = Settings.NoCalibration();
+            ClearEffect();
+            PushGains();
+
+            pattern = 0;
+            for (int i = 0; i < screens.Count; i++)
+            {
+                string key = screens[i].Key;
+                var w = new CalibrationWindow(screens[i], i == 0, settings.Cal[key], Level(bright, key, 50));
+                w.ColorChanged += delegate { PushGains(key); };
+                w.BrightnessChanged += delegate(int v) { SendBrightness(key, v); };
+                w.PatternStep += delegate(int d)
+                {
+                    int n = CalibrationWindow.Patterns.Length;
+                    pattern = (pattern + d + n) % n;
+                    foreach (var other in calWindows) other.ShowPattern(pattern);
+                };
+                w.Saved += SaveCalibration;
+                w.Cancelled += CancelCalibration;
+                // Closing any one window some other way (Alt+F4) counts as cancel.
+                w.Closed += delegate { if (!endingCalibration) CancelCalibration(); };
+                w.ShowPattern(pattern);
+                calWindows.Add(w);
+                w.Show();
+            }
+            calWindows[calWindows.Count - 1].Activate();
+        }
+
+        void SaveCalibration()
+        {
+            if (!calibrating) return;
+            // Brightness offsets are measured from the reference, or from the leftmost DDC/CI monitor
+            // if the reference can't report brightness (a laptop panel, for example).
+            string baseKey = screens[0].Ddc ? screens[0].Key : (monitors.Count > 0 ? monitors[0].Key : null);
+            foreach (var s in screens)
+            {
+                int[] cal = settings.Cal[s.Key];
+                cal[6] = s.Ddc && baseKey != null ? Level(bright, s.Key, 50) - Level(bright, baseKey, 50) : 0;
+            }
+            settings.Linked = true;
+            EndCalibration();
+            settings.Save();
+        }
+
+        void CancelCalibration()
+        {
+            if (!calibrating) return;
+            settings.Cal.Clear();
+            foreach (var kv in calBackup) settings.Cal[kv.Key] = kv.Value;
+            foreach (var kv in brightBackup)
+                if (Level(bright, kv.Key, kv.Value) != kv.Value && monitors.Exists(delegate(Monitors.Info m) { return m.Key == kv.Key; }))
+                    SendBrightness(kv.Key, kv.Value);
+            EndCalibration();
+        }
+
+        void EndCalibration()
+        {
+            endingCalibration = true;
+            foreach (var w in calWindows) if (!w.IsClosed) w.Close();
+            calWindows.Clear();
+            endingCalibration = false;
+            calibrating = false;
+            PushGains();
+            ApplyEffect();
+            ShowMonitors();
+            ShowValues(false);
+            UpdateTooltip();
+        }
+
+        // Turns the lock between calibrated monitors on or off.
+        void ToggleLinked()
+        {
+            settings.Linked = !settings.Linked;
+            if (Matched && selected == null)
+            {
+                // Bring the others in line with the monitor the panel shows.
+                int reference = Level(bright, ShownKey, 50) - Offset(ShownKey);
+                foreach (var m in monitors) SendBrightness(m.Key, reference + Offset(m.Key));
+            }
+            PushGains();
+            settings.Save();
+            ShowMonitors();
+            ShowValues(true);
+            UpdateTooltip();
         }
 
         void ApplyEffect()
         {
+            if (calibrating) { ClearEffect(); return; }
             bool want = settings.Hue != 0 || settings.Saturation != 100;
             if (want)
             {
@@ -2642,17 +3156,20 @@ namespace BrightlyTray
 
         void Quit()
         {
+            if (calibrating) CancelCalibration();
             fade.Stop();
             schedule.Stop();
             settings.Save();
-            // Leave each monitor at the user's own colors rather than stuck warm.
+            // Leave each monitor at the user's own (calibrated) colors rather than stuck warm.
             foreach (var m in monitors)
             {
-                int[] rgb = RgbFor(m.Key);
-                mons.Set(m.Key, Vcp.Red, rgb[0] / 100.0);
-                mons.Set(m.Key, Vcp.Green, rgb[1] / 100.0);
-                mons.Set(m.Key, Vcp.Blue, rgb[2] / 100.0);
+                int[] rgb = RgbFor(m.Key), cal = CalibrationFor(m.Key);
+                mons.Set(m.Key, Vcp.Red, rgb[0] / 100.0 * cal[0] / 100.0);
+                mons.Set(m.Key, Vcp.Green, rgb[1] / 100.0 * cal[1] / 100.0);
+                mons.Set(m.Key, Vcp.Blue, rgb[2] / 100.0 * cal[2] / 100.0);
             }
+            // Gamma curves are software only, so put the straight ones back.
+            GammaRamp.ResetAll();
             ClearEffect();
             tray.Visible = false;
             tray.Dispose();
